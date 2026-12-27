@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -76,9 +77,11 @@ var biliURLLanes = map[string]biliURLLane{
 	// dsh's own plugin for bili (dsh plugin add billion-context) rides proxy
 	// settings of dsh's process, which magpie's http://127.0.0.1 route never
 	// takes; its route's baseURL is editable, so it goes through the prefix
-	// as Hermes does, in every profile (VantH_off on X).
+	// as Hermes does, in every profile (VantH_off on X). When DSH carries
+	// bili's plugin itself, that plugin's own proxy (port-zone.json lane
+	// "dsh") is reused as it is instead of a second bili start (#11706).
 	"dsh": {
-		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.DshURL(a), biliPrefix) },
+		on:  onDshLane,
 		set: agent.DshThrough,
 	},
 	// PI-Desktop has no plugin of bili's, and its host loads no Pi package
@@ -118,12 +121,12 @@ var biliURLLanes = map[string]biliURLLane{
 	},
 }
 
-// biliServing says bili start answers at biliOrigin: its health is
+// biliAnswersAt is whether bili answers at origin: its health is
 // {"ok":true}, which something else on the port doesn't say. A var for
 // tests.
-var biliServing = func() bool {
+var biliAnswersAt = func(origin string) bool {
 	c := &http.Client{Timeout: 2 * time.Second}
-	res, err := c.Get(biliOrigin + "/__bili/health")
+	res, err := c.Get(origin + "/__bili/health")
 	if err != nil {
 		return false
 	}
@@ -132,6 +135,65 @@ var biliServing = func() bool {
 		OK bool `json:"ok"`
 	}
 	return res.StatusCode == http.StatusOK && json.NewDecoder(res.Body).Decode(&h) == nil && h.OK
+}
+
+// biliServing says bili start answers at biliOrigin. A var for tests.
+var biliServing = func() bool { return biliAnswersAt(biliOrigin) }
+
+// biliDshLane is where DSH's own billion-context proxy listens when DSH
+// carries the plugin itself: lane "dsh" in bili's port-zone.json under its
+// state directory ({"lanes":{"dsh":8787}}). "" when there is none or the
+// file doesn't name a usable loopback port. A var for tests.
+var biliDshLane = func() string {
+	b, err := os.ReadFile(filepath.Join(biliStateDir(), "port-zone.json"))
+	if err != nil {
+		return ""
+	}
+	var zone struct {
+		Lanes map[string]int `json:"lanes"`
+	}
+	if json.Unmarshal(b, &zone) != nil {
+		return ""
+	}
+	port := zone.Lanes["dsh"]
+	if port < 1 || port > 65535 {
+		return ""
+	}
+	return biliInstanceOrigin("http://127.0.0.1:" + strconv.Itoa(port))
+}
+
+// dshLanePrefix is the /bili/ prefix on DSH's own lane when that instance
+// answers: magpie reuses it as it is instead of starting a bili start of
+// its own beside it (#11706), "" when DSH runs none or it doesn't answer.
+func dshLanePrefix() string {
+	origin := biliDshLane()
+	if origin == "" || !biliAnswersAt(origin) {
+		return ""
+	}
+	return origin + "/bili/"
+}
+
+// biliPrefixFor is what goes before the gateway's address in an agent's
+// provider: for dsh, DSH's own lane when it answers, else the bili start
+// magpie runs (biliPrefix).
+func biliPrefixFor(id string) string {
+	if id == "dsh" {
+		if prefix := dshLanePrefix(); prefix != "" {
+			return prefix
+		}
+	}
+	return biliPrefix
+}
+
+// onDshLane is whether magpie's routes in DSH go through a bili prefix:
+// the bili start magpie runs, or DSH's own lane while it answers.
+func onDshLane(a *agent.Agent) bool {
+	u := agent.DshURL(a)
+	if strings.HasPrefix(u, biliPrefix) {
+		return true
+	}
+	prefix := dshLanePrefix()
+	return prefix != "" && strings.HasPrefix(u, prefix)
 }
 
 // biliServer is the bili start magpie runs: under ctx (KeepLinked's,
@@ -281,6 +343,18 @@ func biliURLOn(agents []*agent.Agent) bool {
 	return false
 }
 
+// biliStartNeeded is whether any lane that goes through bili's prefix needs
+// the bili start magpie runs: dsh through DSH's own lane is answered by
+// that instance, not by magpie's.
+func biliStartNeeded(agents []*agent.Agent) bool {
+	for _, a := range biliAgents(agents) {
+		if l, ok := biliURLLanes[a.ID]; ok && l.on(a) && biliPrefixFor(a.ID) == biliPrefix {
+			return true
+		}
+	}
+	return false
+}
+
 // biliLanesSeen are the agents detected with a lane through bili's prefix,
 // as last looked for: which agents are on this machine changes when one is
 // installed or taken out, not each 30 s tick, and each look built and
@@ -334,10 +408,13 @@ func setBiliURL(a *agent.Agent, agents []*agent.Agent, bin string, on bool) (*Bi
 	}
 	l := biliURLLanes[a.ID]
 	if on {
-		if err := biliServe(bin); err != nil {
-			return nil, err
+		prefix := biliPrefixFor(a.ID)
+		if prefix == biliPrefix {
+			if err := biliServe(bin); err != nil {
+				return nil, err
+			}
 		}
-		if err := l.set(a, biliPrefix); err != nil {
+		if err := l.set(a, prefix); err != nil {
 			return nil, err
 		}
 	} else {
@@ -376,7 +453,7 @@ func keepBiliServe(ctx context.Context) {
 	if bin == "" {
 		return
 	}
-	if !biliURLOn(biliLaneAgents()) {
+	if !biliStartNeeded(biliLaneAgents()) {
 		return
 	}
 	if biliServing() {
